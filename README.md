@@ -1,41 +1,58 @@
 # Smart Scheduler
 
-Calendly-style booking: see open times, pick a slot, enter name and email, get a confirmation email.
-Booked slots show as **Taken** for everyone afterward.
-
-Stack: Next.js 15 (App Router), Neon Postgres, Gmail SMTP (Nodemailer).
+A sign-in based scheduling app. Users choose an available time, optionally invite another person to accept or reject it, and manage their bookings. It is built with Next.js 15 App Router, Neon Postgres, and Gmail SMTP via Nodemailer.
 
 ## Setup
 
-1. `npm install`
-2. Create a project at neon.tech and copy the **pooled** connection string.
-3. In your Google Account turn on 2-Step Verification, then create an **App Password**.
-4. `cp .env.example .env.local` and fill in `DATABASE_URL`, `GMAIL_USER`, `GMAIL_APP_PASSWORD`,
-   `AUTH_SECRET` (`openssl rand -base64 32`) and `ADMIN_EMAIL` / `ADMIN_PASSWORD` for the first admin.
-5. `npm run db:migrate` (needs Node 20.6+). Safe to re-run; it upgrades an existing database in place.
-6. `npm run dev` and open http://localhost:3000
+1. Install Node.js 20.6 or newer and run `npm install`.
+2. Create a Neon project and copy its **pooled** connection string.
+3. Enable 2-Step Verification in the Gmail account used to send mail, then create a Gmail App Password.
+4. Copy `.env.example` to `.env.local` and configure:
+   - `DATABASE_URL`: Neon pooled connection string.
+   - `GMAIL_USER` and `GMAIL_APP_PASSWORD`: Gmail SMTP credentials.
+   - `HOST_EMAIL`: optional address for host notifications; defaults to `GMAIL_USER`.
+   - `HOST_NAME`, `EVENT_TITLE`, `HOST_TIMEZONE`: optional scheduling profile settings.
+   - `AUTH_SECRET`: random value of at least 32 characters; generate with `openssl rand -base64 32`.
+   - `ADMIN_NAME`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`: optional first-admin account, created by migration. Use a strong password.
+   - `APP_URL`: optional public site origin used in invitation links. Set this in production if the request origin is not the public app URL, for example `https://scheduler.example.com`.
+5. Run `npm run db:migrate`. This creates or upgrades the database schema and creates/promotes the configured admin. It is safe to rerun.
+6. Run `npm run dev` and open `http://localhost:3000`.
 
-Deploy: push to GitHub, import into Vercel, add the same env vars.
+For deployment, configure the same environment variables in the hosting provider, set `APP_URL` to the public origin, and run the database migration against the production database.
 
-## How it works
+## Booking lifecycle
 
-- `src/lib/config.ts`: hours, slot length, days ahead, minimum notice, timezone.
-- `src/lib/availability.ts`: generates slots in the host's timezone as UTC instants.
-- `GET /api/slots`: every slot with `available: true/false` (booked ones are `false`).
-- `POST /api/bookings`: validates the slot is one the host offers, then inserts with
-  `UNIQUE(slot_start)` + `ON CONFLICT DO NOTHING`. Two people booking the same slot at once
-  can't both win; the loser gets a 409 and is sent back to pick another time.
-- Emails (guest confirmation + host notification, both with an `.ics` file) are sent after the
-  booking is saved. If Gmail fails, the booking stays and the UI says so.
-- Guests see times in their own timezone; the host's timezone is used for working hours.
+1. The scheduler calls `GET /api/slots`. `src/lib/availability.ts` generates candidate slots using the host timezone, weekday and working-hour settings, `daysAhead`, and minimum notice in `src/lib/config.ts`. Stored times are UTC instants; the calendar displays them in the visitor's local timezone.
+2. Anyone can browse slots. Booking requires an account. If a visitor is signed out, signing in or registering preserves the selected time. The booking form gets the user's name and email from their account; the only additional field is an optional invite email.
+3. `POST /api/bookings` validates the requested slot against the current generated availability and attempts an atomic database insert. A database uniqueness constraint prevents two active bookings from taking the same time; a conflicting request receives HTTP 409.
+4. Without an invite email, the booking starts as `confirmed`. With an invite email, it starts as `pending`, and that slot remains unavailable while awaiting a response. The booking owner receives confirmation, the host receives a notification, and the invitee receives an email with the event details and calendar attachment.
+5. The invitation email's Accept and Reject links open a response page; the response changes state only after the invitee confirms there. The action uses a random, single-use token whose hash is stored in the database. `POST /api/invitations/[token]/[decision]` accepts only a still-pending invitation, clears its token, and sets its status to `accepted` or `rejected`.
+6. The booking owner is emailed the invitee's decision. `accepted` continues to reserve the time. `rejected` releases it immediately, so that same slot can be booked again. If notification email fails, the recorded response remains saved and the result page reports the email failure.
+7. If Gmail is unavailable during booking, the saved booking remains in the database and the booking UI reports that email could not be sent.
 
-## Accounts, admin and cancelling
+## Accounts and sessions
 
-- Anyone can browse times; booking needs an account (sign-in appears inline, so the chosen time isn't lost).
-- Sessions are a signed, httpOnly cookie. The user is re-checked in the database on every request,
-  so disabling or deleting someone locks them out immediately.
-- `/bookings`: a user's own bookings, with cancel (inline confirm). Cancelling frees the slot at once and
-  emails both sides, with a calendar cancellation attached.
-- `/admin` (admin role only): list users, make or remove admin, disable or enable, delete (upcoming
-  bookings are cancelled), and see or cancel any booking. Admins can't change or delete themselves.
-- Slot uniqueness is a partial unique index on confirmed bookings only, which is why a cancelled slot can be booked again.
+- Registration validates the name, email, and password, hashes passwords with bcrypt, and creates a signed session cookie after successful registration. Login verifies the password and creates the same session.
+- The session cookie is signed, `httpOnly`, and checked against the database on requests. Disabled or deleted accounts can no longer use their session.
+- Sign-out clears the session cookie. Booking and account APIs require authentication; invitation responses are authorized by the single-use invitation token instead.
+
+## Booking management
+
+- `/bookings` lists the signed-in user's bookings. Pending invitations appear as awaiting a response. Owners can cancel future pending, accepted, or confirmed bookings; cancellation invalidates any outstanding invitation token and sends cancellation email with a calendar cancellation attachment.
+- `/admin` is restricted to admins. It lists users and bookings; admins can promote/demote, disable/enable, or delete other users, and cancel bookings. Deleting a user cancels their future active bookings. Admins cannot change or delete their own account.
+- The booking `status` column supports `pending`, `accepted`, `rejected`, `confirmed`, and `cancelled`. The partial unique index reserves a time for pending, accepted, and confirmed bookings; rejected and cancelled bookings no longer block it. Existing confirmed bookings remain compatible.
+
+## Main endpoints
+
+- `GET /api/slots`: generated slots and availability.
+- `POST /api/bookings`, `GET /api/bookings`: create and list the signed-in user's bookings.
+- `DELETE /api/bookings/[id]`: cancel an owned booking or an admin-cancelled booking.
+- `POST /api/invitations/[token]/[decision]`: accept or reject a pending invitation.
+- `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/logout`: account and session actions.
+- `/api/admin/users`, `/api/admin/users/[id]`, `/api/admin/bookings`: admin-only user and booking management.
+
+## Configuration and database
+
+- Scheduling defaults are in `src/lib/config.ts`: `Asia/Manila`, weekdays, 9:00 a.m. to 5:00 p.m., 30-minute slots, 21 days ahead, and two hours minimum notice. Host name, event title, and timezone can be overridden with environment variables.
+- `schema.sql` defines users and bookings, including invite email, invite-token hash, booking status, and the partial unique index for active slot reservations. `npm run db:migrate` applies the schema idempotently and optionally bootstraps the admin account.
+- Booking and invitation emails include `.ics` calendar attachments. Host notifications go to `HOST_EMAIL` or, if unset, `GMAIL_USER`.
